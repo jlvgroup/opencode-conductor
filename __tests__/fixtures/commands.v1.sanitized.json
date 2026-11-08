@@ -3,6 +3,5 @@
   "code-review": { "description": "Review code changes", "backgroundRequired": true },
   "security": { "description": "Security review on changes", "backgroundRequired": true },
   "plan": { "description": "Implementation plan", "backgroundRequired": true },
-  "tdd": { "description": "TDD workflow enforcement", "backgroundRequired": true },
-  "azdo-pr-comments": { "description": "Fetch Azure DevOps PR comments (auth via REDACTED env ref)", "backgroundRequired": false }
+  "tdd": { "description": "TDD workflow enforcement", "backgroundRequired": true }
 }

@@ -14,10 +14,10 @@ const fixture = JSON.parse(
 );
 
 const IMPL = '../../src/commands.js';
-const COMMANDS = ['verify', 'code-review', 'security', 'plan', 'tdd', 'azdo-pr-comments'];
+const COMMANDS = ['verify', 'code-review', 'security', 'plan', 'tdd'];
 
 describe('opencode-conductor command entries (d)', () => {
-  it('fixture covers all six commands (sanitized)', () => {
+  it('fixture covers all five commands (sanitized)', () => {
     for (const c of COMMANDS) assert.ok(fixture[c], `fixture missing /${c}`);
     const raw = JSON.stringify(fixture);
     assert.ok(!/sk-|AZURE_DEVOPS_PAT|api[_-]?key|secret/i.test(raw), 'fixture leaks secret');

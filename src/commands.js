@@ -13,7 +13,6 @@ const FALLBACK = /** @type {Record<string, CommandSpec>} */ ({
   security: { description: 'Security review on changes', backgroundRequired: true },
   plan: { description: 'Implementation plan', backgroundRequired: true },
   tdd: { description: 'TDD workflow enforcement', backgroundRequired: true },
-  'azdo-pr-comments': { description: 'Fetch Azure DevOps PR comments', backgroundRequired: false },
 });
 
 function loadCommands() {
