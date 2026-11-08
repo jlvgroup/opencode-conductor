@@ -7,12 +7,41 @@
 // non-fatal and logged.
 // NOTE: chat.params / chat.message / messages-transform / system-transform
 // have no V2 equivalent and are intentionally left unimplemented.
+// V2 feature ports:
+//   P1 push/merge guard routes through ctx.permission.assert when available
+//      (legacy deny throw kept as fallback; read-only denies unchanged).
+//   P2 durable continuation published once on setup via
+//      ctx.session.instructions.entry.put (compaction hook kept as fallback).
+//   P3 idle nudge: at most one synthetic nudge per idle streak for a session
+//      with unfinished run-state work; never throws.
+//   P4 evidence ring: bounded in-memory record of tool executions.
+import { readFileSync } from 'node:fs';
 import { canUseTool } from './permissions.js';
-import { isPushAllowed, isMergeAllowed } from './approval.js';
-import { loadRunState } from './boulder.js';
+import { isPushAllowed, isMergeAllowed, buildPermissionAssert } from './approval.js';
+import { loadRunState, runStatesFromSetupDoc, buildContinuationEntry } from './boulder.js';
+import { shouldNudge, extractSessionID, buildNudgeText } from './nudge.js';
+import { recordToolEvidence } from './evidence.js';
 
 /** @typedef {Record<string, unknown>} HookInput */
 /** @typedef {(input: HookInput) => unknown} HookFn */
+
+/**
+ * @typedef {object} GuardCtx
+ * @property {{ hook: (name: string, fn: HookFn) => Promise<unknown> }} tool
+ * @property {{
+ *   hook: (name: string, fn: HookFn) => Promise<unknown>,
+ *   synthetic?: (input: { sessionID: string, text: string }) => Promise<unknown>,
+ *   instructions?: { entry?: {
+ *     put?: (input: { sessionID: string, key: string, value: string }) => Promise<void>,
+ *     remove?: (input: { sessionID: string, key: string }) => Promise<void>,
+ *   } },
+ * }} session
+ * @property {{ subscribe: (opts: { types?: string[], signal: AbortSignal }) => AsyncIterable<unknown> }} event
+ * @property {{ assert?: (input: Record<string, unknown>) => Promise<void> }} [permission]
+ */
+
+/** Prefix that marks a permission denial which must propagate out of a hook. */
+const PERMISSION_DENIED = '[opencode-conductor] permission denied';
 
 /** Wrap a hook so failures log instead of breaking the session. */
 function safe(/** @type {HookFn} */ fn) {
@@ -29,9 +58,90 @@ function safe(/** @type {HookFn} */ fn) {
   };
 }
 
+/**
+ * Like safe(), its own try/catch wrapper, but permission denials
+ * (PERMISSION_DENIED prefix) rethrow so the deny reaches the tool call
+ * instead of being swallowed. All other failures log and continue — the
+ * same treatment the legacy safe() gives every throw.
+ * @param {HookFn} fn
+ */
+function safeGuard(fn) {
+  return async (/** @type {unknown} */ raw) => {
+    try {
+      const input = /** @type {HookInput} */ (
+        raw !== null && typeof raw === 'object' ? raw : {}
+      );
+      return await fn(input);
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith(PERMISSION_DENIED)) throw err;
+      console.error('[opencode-conductor] hook failed (non-fatal):', err);
+      return undefined;
+    }
+  };
+}
+
 /** @param {unknown} value */
 function asString(value) {
   return typeof value === 'string' ? value : '';
+}
+
+/**
+ * @param {unknown} ev
+ * @returns {string}
+ */
+function eventType(ev) {
+  if (ev !== null && typeof ev === 'object' && 'type' in ev) {
+    const type = /** @type {Record<string, unknown>} */ (ev).type;
+    return typeof type === 'string' ? type : '';
+  }
+  return '';
+}
+
+/**
+ * Read the plugin-owned persisted run state (state/migrated-boulder-v2.json,
+ * a read-only migration artifact) into per-session run states. A missing or
+ * corrupt file yields [] — never throws.
+ * @returns {import('./boulder.js').RunStateResult[]}
+ */
+function readSetupRunStates() {
+  try {
+    const raw = readFileSync(
+      new URL('../state/migrated-boulder-v2.json', import.meta.url),
+      'utf8',
+    );
+    return runStatesFromSetupDoc(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Route a blocked git push/merge through the V2 permission flow
+ * (ctx.permission.assert) when it is available and the event carries the
+ * sessionID the call needs; otherwise fall back to the legacy deny throw.
+ * A resolved assert means the action was allowed (rule or approval) — the
+ * call proceeds. A rejected assert is rethrown with the PERMISSION_DENIED
+ * prefix so safeGuard() propagates the deny.
+ * @param {GuardCtx} ctx
+ * @param {HookInput} input
+ * @param {'git-push' | 'git-merge'} action
+ * @param {string} fallbackMessage
+ */
+async function guardGitAction(ctx, input, action, fallbackMessage) {
+  const assertFn = ctx.permission?.assert;
+  const payload =
+    typeof assertFn === 'function' ? buildPermissionAssert(input, action) : null;
+  if (typeof assertFn === 'function' && payload !== null) {
+    try {
+      await assertFn(payload);
+      return;
+    } catch (err) {
+      throw new Error(
+        `${PERMISSION_DENIED}: ${action} — ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  throw new Error(fallbackMessage);
 }
 
 export const hooks = {
@@ -49,7 +159,10 @@ export const hooks = {
     }
     return undefined;
   }),
-  'tool.execute.after': safe(() => undefined),
+  'tool.execute.after': safe((input) => {
+    recordToolEvidence(input);
+    return undefined;
+  }),
   event: safe(() => undefined),
   'experimental.session.compacting': safe((input) => {
     const state = loadRunState(
@@ -69,28 +182,36 @@ export function getHookNames() {
  * V2 entrypoint. The V2 loader requires the default export to be a definition
  * with an `id` plus `effect` or `setup` (plain object suffices — no
  * `@opencode/plugin` dependency needed). The contract logic above is rewired:
- *   tool.execute.before -> ctx.tool.hook("execute.before")
- *   tool.execute.after  -> ctx.tool.hook("execute.after")
- *   event               -> ctx.event.subscribe (diagnostics sink, abort on cleanup)
+ *   tool.execute.before -> ctx.tool.hook("execute.before")  [P1: permission.assert]
+ *   tool.execute.after  -> ctx.tool.hook("execute.after")   [P4: evidence ring]
+ *   event               -> ctx.event.subscribe              [P3: idle nudge + sink]
  *   experimental.session.compacting -> ctx.session.hook("compaction").
  * Compaction injection is best-effort: the V2 compaction event shape is not
  * fully documented, so continuation state is attached under a namespaced key
  * (ignored if unsupported, never throws thanks to safe()).
+ * P2 publishes the setup-loaded continuation once via
+ * ctx.session.instructions.entry.put; the compaction hook remains as the
+ * fallback path. Every new registration is defensive: absent APIs or
+ * differently-shaped payloads degrade to a no-op, never a crash.
  */
 export default {
   id: 'opencode-conductor',
   /**
-   * @param {{
-   *   tool: { hook: (name: string, fn: HookFn) => Promise<unknown> },
-   *   session: { hook: (name: string, fn: HookFn) => Promise<unknown> },
-   *   event: { subscribe: (opts: { signal: AbortSignal }) => AsyncIterable<unknown> }
-   * }} ctx
+   * @param {GuardCtx} ctx
    * @returns {Promise<() => void>}
    */
   setup: async (ctx) => {
+    /** Per-session run states (setup-seeded, refreshed by the compaction hook). */
+    const runStates = /** @type {Map<string, import('./boulder.js').RunStateResult>} */ (new Map());
+    /** Sessions already nudged in the current idle streak. */
+    const nudged = /** @type {Set<string>} */ (new Set());
+    const controller = new AbortController();
+
+    // P1: push/merge guard — permission.assert when possible, deny throw as
+    // fallback. Read-only agent denies keep their existing behaviour.
     await ctx.tool.hook(
       'execute.before',
-      safe((input) => {
+      safeGuard(async (input) => {
         const tool = asString(input.tool);
         const agent = asString(input.agent);
         if (agent && tool && !canUseTool(agent, tool)) {
@@ -98,39 +219,148 @@ export default {
         }
         const cmd = JSON.stringify(input.input ?? '');
         if (/git\s+push\b/.test(cmd) && !isPushAllowed(input)) {
-          throw new Error('[opencode-conductor] denied: push requires explicit go');
+          await guardGitAction(
+            ctx,
+            input,
+            'git-push',
+            '[opencode-conductor] denied: push requires explicit go',
+          );
+          return undefined;
         }
         if (/gh\s+pr\s+merge\b/.test(cmd) && !isMergeAllowed(input)) {
-          throw new Error('[opencode-conductor] denied: merge requires explicit go');
+          await guardGitAction(
+            ctx,
+            input,
+            'git-merge',
+            '[opencode-conductor] denied: merge requires explicit go',
+          );
         }
         return undefined;
       }),
     );
+
+    // P4: evidence ring for tool executions (bounded, in-memory only).
     await ctx.tool.hook(
       'execute.after',
-      safe(() => undefined),
+      safe((input) => {
+        recordToolEvidence(input);
+        return undefined;
+      }),
     );
+
+    // Compaction fallback (kept) + run-state registry refresh. A shimmed or
+    // continuation-less state clears the session's entry and resets its
+    // nudge guard (run state cleared).
     await ctx.session.hook(
       'compaction',
       safe((input) => {
+        const sid = asString(input.sessionID);
         const state = loadRunState(
           'runState' in input ? input.runState : { kind: 'missing' },
         );
-        if (state.shimmed || !state.continuation) return undefined;
+        if (state.shimmed || !state.continuation) {
+          if (sid !== '') {
+            runStates.delete(sid);
+            nudged.delete(sid);
+          }
+          return undefined;
+        }
         input.conductorContinuation = state.continuation;
+        runStates.set(sid !== '' ? sid : state.continuation.sessionID, state);
         return undefined;
       }),
     );
-    const controller = new AbortController();
+
+    // P2: durable continuation — publish the setup-loaded continuation as a
+    // session instruction entry. Only the first continuation (the active
+    // work) is published; the per-session registry is seeded with all of
+    // them for the idle nudge below.
+    /** @type {{ sessionID: string, key: string, value: string } | null} */
+    let publishedEntry = null;
+    try {
+      const setupStates = readSetupRunStates();
+      for (const state of setupStates) {
+        if (state.continuation !== null) runStates.set(state.continuation.sessionID, state);
+      }
+      const put = ctx.session.instructions?.entry?.put;
+      if (typeof put === 'function' && setupStates.length > 0) {
+        const entry = buildContinuationEntry(setupStates[0]);
+        if (entry !== null) {
+          await put({ sessionID: entry.sessionID, key: entry.key, value: entry.value });
+          publishedEntry = entry;
+        }
+      }
+    } catch (err) {
+      console.error('[opencode-conductor] continuation publish failed (non-fatal):', err);
+    }
+
+    // P3: idle nudge — at most one synthetic nudge per idle streak for a
+    // session with unfinished work. Its own try/catch loop: never throws.
     void (async () => {
       try {
-        for await (const _event of ctx.event.subscribe({ signal: controller.signal })) {
-          // Diagnostics sink; intentionally no-op.
+        for await (const ev of ctx.event.subscribe({
+          types: ['session.idle'],
+          signal: controller.signal,
+        })) {
+          try {
+            const sid = extractSessionID(ev);
+            if (sid === '') continue;
+            const state = runStates.get(sid) ?? null;
+            if (shouldNudge(state, nudged.has(sid))) {
+              const send = ctx.session.synthetic;
+              if (typeof send === 'function') {
+                const summary = asString(state?.continuation?.summary);
+                await send({
+                  sessionID: sid,
+                  text: buildNudgeText(sid, summary !== '' ? summary : 'run pending'),
+                });
+              }
+              nudged.add(sid);
+            } else if (state === null || state.continuation === null) {
+              nudged.delete(sid); // run state cleared for this session
+            }
+          } catch (err) {
+            console.error('[opencode-conductor] idle nudge failed (non-fatal):', err);
+          }
+        }
+      } catch {
+        // Aborted on cleanup, or the event type is unsupported — non-fatal.
+      }
+    })();
+
+    // All-events sink: resets the nudge guard when a session shows non-idle
+    // activity (and doubles as the diagnostics sink).
+    void (async () => {
+      try {
+        for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
+          try {
+            if (eventType(ev) === 'session.idle') continue;
+            const sid = extractSessionID(ev);
+            if (sid !== '') nudged.delete(sid);
+          } catch {
+            // Non-fatal.
+          }
         }
       } catch {
         // Aborted on cleanup.
       }
     })();
-    return () => controller.abort();
+
+    return () => {
+      controller.abort();
+      // Best-effort hygiene: remove the instruction entry we published.
+      if (publishedEntry !== null) {
+        try {
+          const remove = ctx.session.instructions?.entry?.remove;
+          if (typeof remove === 'function') {
+            void remove({ sessionID: publishedEntry.sessionID, key: publishedEntry.key }).catch(
+              () => undefined,
+            );
+          }
+        } catch {
+          // Non-fatal.
+        }
+      }
+    };
   },
 };

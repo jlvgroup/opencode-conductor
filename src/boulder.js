@@ -190,3 +190,81 @@ export function migrateDocuments(docs) {
   }
   return { outcomes, report };
 }
+
+/** Key under which the durable continuation is published as a session instruction entry. */
+export const CONTINUATION_ENTRY_KEY = 'conductor-continuation';
+
+/**
+ * Pure: map a loaded run state to a durable session-instruction entry (the
+ * ctx.session.instructions.entry.put payload), or null when there is nothing
+ * to continue. Used by the P2 durable-continuation path on plugin setup.
+ * @param {unknown} state
+ * @returns {{ sessionID: string, key: string, value: string } | null}
+ */
+export function buildContinuationEntry(state) {
+  try {
+    if (!isRecord(state) || state.shimmed === true) return null;
+    const cont = state.continuation;
+    if (!isRecord(cont) || typeof cont.sessionID !== 'string' || cont.sessionID.length === 0) {
+      return null;
+    }
+    const value =
+      typeof cont.summary === 'string' && cont.summary.length > 0
+        ? cont.summary
+        : buildSummary(cont.sessionID, 'continuation pending');
+    return { sessionID: cont.sessionID, key: CONTINUATION_ENTRY_KEY, value };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure: coerce an already-loaded run-state result (persisted artifact shape
+ * { shimmed, runs, continuation }) or return null when it carries no usable
+ * continuation.
+ * @param {Record<string, unknown>} value
+ * @returns {RunStateResult | null}
+ */
+function coerceRunStateResult(value) {
+  if (!isRecord(value.continuation)) return null;
+  const sessionID = value.continuation.sessionID;
+  if (typeof sessionID !== 'string' || sessionID.length === 0) return null;
+  const summary =
+    typeof value.continuation.summary === 'string' && value.continuation.summary.length > 0
+      ? value.continuation.summary
+      : buildSummary(sessionID, 'persisted continuation');
+  const runs = Array.isArray(value.runs) ? value.runs.filter((r) => isRecord(r)) : [];
+  return { shimmed: value.shimmed === true, runs, continuation: { sessionID, summary } };
+}
+
+/**
+ * Pure: normalize the persisted setup doc (state/migrated-boulder-v2.json
+ * shape: { boulder: RunStateResult, runs: [{ file, shimmed, continuation }] })
+ * into per-session run states. Falls back to treating the whole doc as one
+ * run state via loadRunState. Always returns an array; never throws.
+ * @param {unknown} doc
+ * @returns {RunStateResult[]}
+ */
+export function runStatesFromSetupDoc(doc) {
+  try {
+    if (!isRecord(doc)) return [];
+    /** @type {RunStateResult[]} */
+    const out = [];
+    if (isRecord(doc.boulder)) {
+      const st = coerceRunStateResult(doc.boulder);
+      if (st !== null) out.push(st);
+    }
+    if (Array.isArray(doc.runs)) {
+      for (const entry of doc.runs) {
+        if (!isRecord(entry)) continue;
+        const st = coerceRunStateResult(entry);
+        if (st !== null) out.push(st);
+      }
+    }
+    if (out.length > 0) return out;
+    const single = loadRunState(doc);
+    return single.shimmed && single.continuation === null ? [] : [single];
+  } catch {
+    return [];
+  }
+}
