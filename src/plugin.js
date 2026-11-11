@@ -10,15 +10,17 @@
 // V2 feature ports:
 //   P1 push/merge guard routes through ctx.permission.assert when available
 //      (legacy deny throw kept as fallback; read-only denies unchanged).
-//   P2 durable continuation published once on setup via
-//      ctx.session.instructions.entry.put (compaction hook kept as fallback).
+//   P2 durable continuation: published once on setup via
+//      ctx.session.instructions.entry.put (runtime-verified API), and
+//      re-injected by the compaction hook as a synthetic part carrying the
+//      upstream compaction_continue marker when the registry has the session.
 //   P3 idle nudge: at most one synthetic nudge per idle streak for a session
 //      with unfinished run-state work; never throws.
 //   P4 evidence ring: bounded in-memory record of tool executions.
 import { readFileSync } from 'node:fs';
 import { canUseTool } from './permissions.js';
 import { isPushAllowed, isMergeAllowed, buildPermissionAssert } from './approval.js';
-import { loadRunState, runStatesFromSetupDoc, buildContinuationEntry } from './boulder.js';
+import { runStatesFromSetupDoc, buildContinuationEntry } from './boulder.js';
 import { shouldNudge, extractSessionID, buildNudgeText } from './nudge.js';
 import { recordToolEvidence } from './evidence.js';
 
@@ -42,6 +44,11 @@ import { recordToolEvidence } from './evidence.js';
 
 /** Prefix that marks a permission denial which must propagate out of a hook. */
 const PERMISSION_DENIED = '[opencode-conductor] permission denied';
+
+/** Per-session run-state registry: continuation-bearing states keyed by the session they belong to. */
+const runStates = /** @type {Map<string, import('./boulder.js').RunStateResult>} */ (new Map());
+/** Sessions already nudged in the current idle streak. */
+const nudged = /** @type {Set<string>} */ (new Set());
 
 /** Wrap a hook so failures log instead of breaking the session. */
 function safe(/** @type {HookFn} */ fn) {
@@ -83,6 +90,58 @@ function safeGuard(fn) {
 /** @param {unknown} value */
 function asString(value) {
   return typeof value === 'string' ? value : '';
+}
+
+/**
+ * Test/ops seam: seed or clear the per-session run-state registry used by
+ * the compaction hook and the idle nudge. Not part of the runtime wiring —
+ * runtime seeding happens once on setup from state/migrated-boulder-v2.json.
+ * @param {string} sessionID
+ * @param {import('./boulder.js').RunStateResult | null} state
+ */
+export function seedRunState(sessionID, state) {
+  if (typeof sessionID !== 'string' || sessionID === '' || state === null) {
+    runStates.delete(sessionID);
+    return;
+  }
+  runStates.set(sessionID, state);
+}
+
+/**
+ * Append the session's continuation to a compaction event as a synthetic
+ * user message whose text part carries the upstream OMO compaction marker
+ * (`metadata.compaction_continue === true`). Best-effort: returns false and
+ * changes nothing when the event has no message array to append to.
+ * @param {HookInput} event
+ * @param {string} sessionID
+ * @param {string} summary
+ * @returns {boolean} whether a message was appended
+ */
+export function injectContinuationMessage(event, sessionID, summary) {
+  const messages = event.messages;
+  if (!Array.isArray(messages)) return false;
+  const text =
+    typeof summary === 'string' && summary.trim() !== ''
+      ? summary
+      : `resume session ${sessionID}`;
+  messages.push({
+    info: {
+      id: `conductor-continuation-${sessionID}-${Date.now()}`,
+      sessionID,
+      role: 'user',
+      agent: 'compaction',
+      time: { created: Date.now() },
+    },
+    parts: [
+      {
+        type: 'text',
+        text,
+        synthetic: true,
+        metadata: { compaction_continue: true },
+      },
+    ],
+  });
+  return true;
 }
 
 /**
@@ -184,13 +243,7 @@ export const hooks = {
     return undefined;
   }),
   event: safe(() => undefined),
-  'experimental.session.compacting': safe((input) => {
-    const state = loadRunState(
-      'runState' in input ? input.runState : { kind: 'missing' },
-    );
-    if (state.shimmed) return undefined;
-    return { continuation: state.continuation };
-  }),
+  'experimental.session.compacting': safe(() => undefined),
 };
 
 /** @returns {string[]} */
@@ -222,9 +275,9 @@ export default {
    */
   setup: async (ctx) => {
     /** Per-session run states (setup-seeded, refreshed by the compaction hook). */
-    const runStates = /** @type {Map<string, import('./boulder.js').RunStateResult>} */ (new Map());
-    /** Sessions already nudged in the current idle streak. */
-    const nudged = /** @type {Set<string>} */ (new Set());
+    // Per-session run-state registry (setup-seeded, refreshed by the
+    // compaction hook and the seedRunState test/ops seam) and the nudge
+    // guard live at module scope: the plugin loads once per runtime.
     const controller = new AbortController();
 
     // P1: push/merge guard — permission.assert when possible, deny throw as
@@ -268,25 +321,29 @@ export default {
       }),
     );
 
-    // Compaction fallback (kept) + run-state registry refresh. A shimmed or
-    // continuation-less state clears the session's entry and resets its
-    // nudge guard (run state cleared).
+    // Compaction hook: re-inject the session's tracked continuation when the
+    // runtime compacts it. The runtime event carries sessionID/agent/tools/
+    // model/system/messages and no run-state payload (verified against the
+    // running binary and dcp's use of the same hook), so state comes from the
+    // setup-seeded registry. Injection mirrors upstream OMO's compaction
+    // marker: a synthetic user text part with
+    // metadata.compaction_continue === true. Unknown or continuation-less
+    // sessions clear their registry entry and nudge guard (run state done).
     await ctx.session.hook(
       'compaction',
-      safe((input) => {
-        const sid = asString(input.sessionID);
-        const state = loadRunState(
-          'runState' in input ? input.runState : { kind: 'missing' },
-        );
-        if (state.shimmed || !state.continuation) {
+      safe((event) => {
+        const sid = asString(event.sessionID);
+        const state = sid !== '' ? (runStates.get(sid) ?? null) : null;
+        const cont = state?.continuation ?? null;
+        if (state === null || cont === null) {
           if (sid !== '') {
             runStates.delete(sid);
             nudged.delete(sid);
           }
           return undefined;
         }
-        input.conductorContinuation = state.continuation;
-        runStates.set(sid !== '' ? sid : state.continuation.sessionID, state);
+        injectContinuationMessage(event, sid, asString(cont.summary));
+        nudged.delete(sid); // fresh idle streak after compaction
         return undefined;
       }),
     );

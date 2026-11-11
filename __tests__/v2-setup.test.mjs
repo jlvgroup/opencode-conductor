@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import plugin from '../src/plugin.js';
+import plugin, { seedRunState } from '../src/plugin.js';
 import { evidenceSnapshot } from '../src/evidence.js';
 
 /** @typedef {Parameters<typeof plugin.setup>[0]} Ctx */
@@ -270,14 +270,10 @@ describe('opencode-conductor V2 setup wiring (P1-P4)', () => {
   it('P3: nudges once per idle streak and resets on non-idle activity', async () => {
     const h = makeCtx({ permission: false });
     const cleanup = await plugin.setup(h.ctx);
-    const compaction = findHook(h.sessionHooks, 'compaction');
-    await compaction.fn({
-      sessionID: 'ses_nudge',
-      runState: {
-        kind: 'valid',
-        runs: [{ id: 'r1', status: 'running' }],
-        continuation: { sessionID: 'ses_nudge', summary: 'work pending' },
-      },
+    seedRunState('ses_nudge', {
+      shimmed: false,
+      runs: [{ id: 'r1', status: 'running' }],
+      continuation: { sessionID: 'ses_nudge', summary: 'work pending' },
     });
     h.idle.push({ type: 'session.idle', sessionID: 'ses_nudge' });
     await settle();
@@ -289,10 +285,11 @@ describe('opencode-conductor V2 setup wiring (P1-P4)', () => {
     // Non-idle activity for the session resets the guard...
     h.all.push({ type: 'message.updated', sessionID: 'ses_nudge' });
     await settle();
-    // ...and the compaction hook still holds the session's run state.
+    // ...and the registry still holds the session's run state.
     h.idle.push({ type: 'session.idle', sessionID: 'ses_nudge' });
     await settle();
     assert.equal(h.synthetics.length, 2, 'guard must reset after non-idle activity');
+    seedRunState('ses_nudge', null);
     h.idle.end();
     h.all.end();
     cleanup();
@@ -301,18 +298,15 @@ describe('opencode-conductor V2 setup wiring (P1-P4)', () => {
   it('P3: no nudge when the run state has only terminal runs', async () => {
     const h = makeCtx({ permission: false });
     const cleanup = await plugin.setup(h.ctx);
-    const compaction = findHook(h.sessionHooks, 'compaction');
-    await compaction.fn({
-      sessionID: 'ses_done',
-      runState: {
-        kind: 'valid',
-        runs: [{ id: 'r1', status: 'completed' }],
-        continuation: { sessionID: 'ses_done', summary: 'done work' },
-      },
+    seedRunState('ses_done', {
+      shimmed: false,
+      runs: [{ id: 'r1', status: 'completed' }],
+      continuation: { sessionID: 'ses_done', summary: 'done work' },
     });
     h.idle.push({ type: 'session.idle', sessionID: 'ses_done' });
     await settle();
     assert.equal(h.synthetics.length, 0, 'terminal work must not nudge');
+    seedRunState('ses_done', null);
     h.idle.end();
     h.all.end();
     cleanup();
@@ -321,20 +315,16 @@ describe('opencode-conductor V2 setup wiring (P1-P4)', () => {
   it('P3: a cleared run state resets the nudge guard', async () => {
     const h = makeCtx({ permission: false });
     const cleanup = await plugin.setup(h.ctx);
-    const compaction = findHook(h.sessionHooks, 'compaction');
-    await compaction.fn({
-      sessionID: 'ses_clear',
-      runState: {
-        kind: 'valid',
-        runs: [{ id: 'r1', status: 'running' }],
-        continuation: { sessionID: 'ses_clear', summary: 'pending' },
-      },
+    seedRunState('ses_clear', {
+      shimmed: false,
+      runs: [{ id: 'r1', status: 'running' }],
+      continuation: { sessionID: 'ses_clear', summary: 'pending' },
     });
     h.idle.push({ type: 'session.idle', sessionID: 'ses_clear' });
     await settle();
     assert.equal(h.synthetics.length, 1);
-    // Shimmed/absent state on the next compaction clears the session entry.
-    await compaction.fn({ sessionID: 'ses_clear', runState: { kind: 'missing' } });
+    // Clearing the registry entry resets the nudge guard.
+    seedRunState('ses_clear', null);
     h.idle.push({ type: 'session.idle', sessionID: 'ses_clear' });
     await settle();
     assert.equal(h.synthetics.length, 1, 'cleared run state must not nudge again');
