@@ -41,6 +41,31 @@ function commandText(input) {
  * @param {Record<string, unknown>} input
  * @returns {Record<string, unknown> | null}
  */
+/**
+ * The permission rules are written as prefixed command patterns (`git push *`),
+ * but the event carries the whole shell script. A script whose first line is
+ * `cd …` therefore matches no rule and every such push falls through to the
+ * blanket ask. Return the single command the guard is actually about, so the
+ * rules see what they were written for.
+ * @param {string} cmd
+ * @param {'git-push' | 'git-merge'} action
+ * @returns {string}
+ */
+function commandSegment(cmd, action) {
+  const pattern =
+    action === 'git-merge'
+      ? /(?:gh\s+pr\s+merge\b|glab\s+mr\s+(?:merge|accept)\b|state_event=merge)/
+      : /git\s+push\b/;
+  const parts = cmd
+    .split(/\r?\n|&&|\|\||;/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  for (const part of parts) {
+    if (pattern.test(part)) return part;
+  }
+  return cmd;
+}
+
 function nestedContext(input) {
   const context = input.context;
   return context !== null && typeof context === 'object'
@@ -68,7 +93,7 @@ export function buildPermissionAssert(rawInput, action) {
     const payload = {
       sessionID,
       action,
-      resources: [cmd.length > 0 ? cmd : JSON.stringify(input.input ?? '')],
+      resources: [cmd.length > 0 ? commandSegment(cmd, action) : JSON.stringify(input.input ?? '')],
     };
     const context = nestedContext(input);
     const pick = (/** @type {string} */ key) => {

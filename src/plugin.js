@@ -86,6 +86,26 @@ function asString(value) {
 }
 
 /**
+ * The shell command this event runs, or '' when the tool takes no command.
+ * Guarding on the raw `JSON.stringify(input.input)` misreads any tool whose
+ * arguments merely CONTAIN the words "git push" or "glab mr merge" (a memory
+ * write, a compress summary) as that action, and asks the user to approve a
+ * merge that is not happening.
+ * @param {Record<string, unknown>} input
+ * @returns {string}
+ */
+function commandOf(input) {
+  const direct = /** @type {Record<string, unknown>} */ (input).command;
+  if (typeof direct === 'string' && direct.trim().length > 0) return direct;
+  const nested = /** @type {Record<string, unknown>} */ (input).input;
+  if (nested !== null && typeof nested === 'object') {
+    const command = /** @type {Record<string, unknown>} */ (nested).command;
+    if (typeof command === 'string' && command.trim().length > 0) return command;
+  }
+  return '';
+}
+
+/**
  * @param {unknown} ev
  * @returns {string}
  */
@@ -217,8 +237,8 @@ export default {
         if (agent && tool && !canUseTool(agent, tool)) {
           throw new Error(`[opencode-conductor] denied: ${agent} may not use ${tool}`);
         }
-        const cmd = JSON.stringify(input.input ?? '');
-        if (/git\s+push\b/.test(cmd) && !isPushAllowed(input)) {
+        const cmd = commandOf(input);
+        if (cmd.length > 0 && /git\s+push\b/.test(cmd) && !isPushAllowed(input)) {
           await guardGitAction(
             ctx,
             input,
@@ -227,7 +247,7 @@ export default {
           );
           return undefined;
         }
-        if (/gh\s+pr\s+merge\b/.test(cmd) && !isMergeAllowed(input)) {
+        if (cmd.length > 0 && /gh\s+pr\s+merge\b|glab\s+mr\s+(?:merge|accept)\b|state_event=merge/.test(cmd) && !isMergeAllowed(input)) {
           await guardGitAction(
             ctx,
             input,

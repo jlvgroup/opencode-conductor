@@ -83,4 +83,56 @@ describe('opencode-conductor permission assert payload (g1)', () => {
     assert.equal(buildPermissionAssert('garbage', 'git-push'), null);
     assert.equal(buildPermissionAssert(null, 'git-push'), null);
   });
+
+  it('extracts the git push segment from a multi-line script', () => {
+    const payload = buildPermissionAssert(
+      {
+        tool: 'bash',
+        sessionID: 'ses_1',
+        input: { command: 'cd ~/repo\nnpm run build\ngit push origin feat/x' },
+      },
+      'git-push',
+    );
+    assert.ok(payload);
+    assert.deepEqual(payload.resources, ['git push origin feat/x']);
+  });
+
+  it('extracts the git push segment across && and ; separators', () => {
+    const payload = buildPermissionAssert(
+      {
+        tool: 'bash',
+        sessionID: 'ses_1',
+        input: { command: 'cd ~/repo && git pull --rebase; git push' },
+      },
+      'git-push',
+    );
+    assert.ok(payload);
+    assert.deepEqual(payload.resources, ['git push']);
+  });
+
+  it('extracts the glab merge segment for the git-merge action', () => {
+    const payload = buildPermissionAssert(
+      {
+        tool: 'bash',
+        sessionID: 'ses_1',
+        input: { command: 'cd ~/repo\nglab mr merge 12' },
+      },
+      'git-merge',
+    );
+    assert.ok(payload);
+    assert.deepEqual(payload.resources, ['glab mr merge 12']);
+  });
+
+  it('keeps the full script when no segment matches', () => {
+    const payload = buildPermissionAssert(
+      {
+        tool: 'bash',
+        sessionID: 'ses_1',
+        input: { command: 'cd ~/repo\necho hello' },
+      },
+      'git-push',
+    );
+    assert.ok(payload);
+    assert.deepEqual(payload.resources, ['cd ~/repo\necho hello']);
+  });
 });
