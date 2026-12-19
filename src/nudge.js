@@ -33,6 +33,11 @@ export function shouldNudge(state, seen) {
     if (cont === null || typeof cont.sessionID !== 'string' || cont.sessionID.length === 0) {
       return false;
     }
+    // Upstream #4744: a completed work never restarts its continuation on
+    // idle, even when other runs still show unfinished work.
+    if (typeof cont.status === 'string' && cont.status.toLowerCase() === 'completed') {
+      return false;
+    }
     const runs = Array.isArray(state.runs) ? state.runs : [];
     if (runs.length > 0) {
       const unfinished = runs.some((run) => {

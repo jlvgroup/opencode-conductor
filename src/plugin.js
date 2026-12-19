@@ -87,6 +87,43 @@ function safeGuard(fn) {
   };
 }
 
+/**
+ * Emit one per-hook timing line to stderr. No-op unless timing is
+ * enabled (OPENCODE_CONDUCTOR_TIMING=1), so callers can call freely.
+ * Format: `[opencode-conductor] hook <name> <duration_ms>ms`.
+ * @param {string} name hook name to report
+ * @param {number} startedAt performance.now() captured before the hook ran
+ */
+function logTiming(name, startedAt) {
+  if (process.env.OPENCODE_CONDUCTOR_TIMING !== '1') return;
+  console.error(
+    `[opencode-conductor] hook ${name} ${(performance.now() - startedAt).toFixed(3)}ms`,
+  );
+}
+
+/**
+ * Opt-in per-hook latency instrumentation (diagnostics only — measures,
+ * never changes behaviour). With OPENCODE_CONDUCTOR_TIMING=1 every call
+ * of the wrapped hook logs one stderr line carrying the hook's own name;
+ * errors and return values pass through unchanged (try/finally, so
+ * permission denies still rethrow). With the flag unset — the default —
+ * fn is returned untouched: zero overhead, no output.
+ * @param {string} name hook name to report on each call
+ * @param {HookFn} fn hook to measure
+ * @returns {HookFn}
+ */
+export function timed(name, fn) {
+  if (process.env.OPENCODE_CONDUCTOR_TIMING !== '1') return fn;
+  return async (raw) => {
+    const startedAt = performance.now();
+    try {
+      return await fn(raw);
+    } finally {
+      logTiming(name, startedAt);
+    }
+  };
+}
+
 /** @param {unknown} value */
 function asString(value) {
   return typeof value === 'string' ? value : '';
@@ -224,26 +261,35 @@ async function guardGitAction(ctx, input, action, fallbackMessage) {
 }
 
 export const hooks = {
-  'tool.execute.before': safe((input) => {
-    const agent = asString(input.agent);
-    const tool = asString(input.tool);
-    if (agent && tool && !canUseTool(agent, tool)) {
-      throw new Error(`[opencode-conductor] denied: ${agent} may not use ${tool}`);
-    }
-    if (input.operation === 'push' && !isPushAllowed(input)) {
-      throw new Error('[opencode-conductor] denied: push requires explicit go');
-    }
-    if (input.operation === 'merge' && !isMergeAllowed(input)) {
-      throw new Error('[opencode-conductor] denied: merge requires explicit go');
-    }
-    return undefined;
-  }),
-  'tool.execute.after': safe((input) => {
-    recordToolEvidence(input);
-    return undefined;
-  }),
-  event: safe(() => undefined),
-  'experimental.session.compacting': safe(() => undefined),
+  'tool.execute.before': timed(
+    'tool.execute.before',
+    safe((input) => {
+      const agent = asString(input.agent);
+      const tool = asString(input.tool);
+      if (agent && tool && !canUseTool(agent, tool)) {
+        throw new Error(`[opencode-conductor] denied: ${agent} may not use ${tool}`);
+      }
+      if (input.operation === 'push' && !isPushAllowed(input)) {
+        throw new Error('[opencode-conductor] denied: push requires explicit go');
+      }
+      if (input.operation === 'merge' && !isMergeAllowed(input)) {
+        throw new Error('[opencode-conductor] denied: merge requires explicit go');
+      }
+      return undefined;
+    }),
+  ),
+  'tool.execute.after': timed(
+    'tool.execute.after',
+    safe((input) => {
+      recordToolEvidence(input);
+      return undefined;
+    }),
+  ),
+  event: timed('event', safe(() => undefined)),
+  'experimental.session.compacting': timed(
+    'experimental.session.compacting',
+    safe(() => undefined),
+  ),
 };
 
 /** @returns {string[]} */
@@ -274,6 +320,7 @@ export default {
    * @returns {Promise<() => void>}
    */
   setup: async (ctx) => {
+    const setupStartedAt = performance.now();
     /** Per-session run states (setup-seeded, refreshed by the compaction hook). */
     // Per-session run-state registry (setup-seeded, refreshed by the
     // compaction hook and the seedRunState test/ops seam) and the nudge
@@ -284,41 +331,47 @@ export default {
     // fallback. Read-only agent denies keep their existing behaviour.
     await ctx.tool.hook(
       'execute.before',
-      safeGuard(async (input) => {
-        const tool = asString(input.tool);
-        const agent = asString(input.agent);
-        if (agent && tool && !canUseTool(agent, tool)) {
-          throw new Error(`[opencode-conductor] denied: ${agent} may not use ${tool}`);
-        }
-        const cmd = commandOf(input);
-        if (cmd.length > 0 && /git\s+push\b/.test(cmd) && !isPushAllowed(input)) {
-          await guardGitAction(
-            ctx,
-            input,
-            'git-push',
-            '[opencode-conductor] denied: push requires explicit go',
-          );
+      timed(
+        'execute.before',
+        safeGuard(async (input) => {
+          const tool = asString(input.tool);
+          const agent = asString(input.agent);
+          if (agent && tool && !canUseTool(agent, tool)) {
+            throw new Error(`[opencode-conductor] denied: ${agent} may not use ${tool}`);
+          }
+          const cmd = commandOf(input);
+          if (cmd.length > 0 && /git\s+push\b/.test(cmd) && !isPushAllowed(input)) {
+            await guardGitAction(
+              ctx,
+              input,
+              'git-push',
+              '[opencode-conductor] denied: push requires explicit go',
+            );
+            return undefined;
+          }
+          if (cmd.length > 0 && /gh\s+pr\s+merge\b|glab\s+mr\s+(?:merge|accept)\b|state_event=merge/.test(cmd) && !isMergeAllowed(input)) {
+            await guardGitAction(
+              ctx,
+              input,
+              'git-merge',
+              '[opencode-conductor] denied: merge requires explicit go',
+            );
+          }
           return undefined;
-        }
-        if (cmd.length > 0 && /gh\s+pr\s+merge\b|glab\s+mr\s+(?:merge|accept)\b|state_event=merge/.test(cmd) && !isMergeAllowed(input)) {
-          await guardGitAction(
-            ctx,
-            input,
-            'git-merge',
-            '[opencode-conductor] denied: merge requires explicit go',
-          );
-        }
-        return undefined;
-      }),
+        }),
+      ),
     );
 
     // P4: evidence ring for tool executions (bounded, in-memory only).
     await ctx.tool.hook(
       'execute.after',
-      safe((input) => {
-        recordToolEvidence(input);
-        return undefined;
-      }),
+      timed(
+        'execute.after',
+        safe((input) => {
+          recordToolEvidence(input);
+          return undefined;
+        }),
+      ),
     );
 
     // Compaction hook: re-inject the session's tracked continuation when the
@@ -331,21 +384,24 @@ export default {
     // sessions clear their registry entry and nudge guard (run state done).
     await ctx.session.hook(
       'compaction',
-      safe((event) => {
-        const sid = asString(event.sessionID);
-        const state = sid !== '' ? (runStates.get(sid) ?? null) : null;
-        const cont = state?.continuation ?? null;
-        if (state === null || cont === null) {
-          if (sid !== '') {
-            runStates.delete(sid);
-            nudged.delete(sid);
+      timed(
+        'compaction',
+        safe((event) => {
+          const sid = asString(event.sessionID);
+          const state = sid !== '' ? (runStates.get(sid) ?? null) : null;
+          const cont = state?.continuation ?? null;
+          if (state === null || cont === null) {
+            if (sid !== '') {
+              runStates.delete(sid);
+              nudged.delete(sid);
+            }
+            return undefined;
           }
+          injectContinuationMessage(event, sid, asString(cont.summary));
+          nudged.delete(sid); // fresh idle streak after compaction
           return undefined;
-        }
-        injectContinuationMessage(event, sid, asString(cont.summary));
-        nudged.delete(sid); // fresh idle streak after compaction
-        return undefined;
-      }),
+        }),
+      ),
     );
 
     // P2: durable continuation — publish the setup-loaded continuation as a
@@ -373,6 +429,26 @@ export default {
 
     // P3: idle nudge — at most one synthetic nudge per idle streak for a
     // session with unfinished work. Its own try/catch loop: never throws.
+    // The per-event handler is timed like every other hook when
+    // OPENCODE_CONDUCTOR_TIMING=1 (identity pass-through otherwise).
+    const onSessionIdle = timed('event:session.idle', async (/** @type {unknown} */ ev) => {
+      const sid = extractSessionID(ev);
+      if (sid === '') return;
+      const state = runStates.get(sid) ?? null;
+      if (shouldNudge(state, nudged.has(sid))) {
+        const send = ctx.session.synthetic;
+        if (typeof send === 'function') {
+          const summary = asString(state?.continuation?.summary);
+          await send({
+            sessionID: sid,
+            text: buildNudgeText(sid, summary !== '' ? summary : 'run pending'),
+          });
+        }
+        nudged.add(sid);
+      } else if (state === null || state.continuation === null) {
+        nudged.delete(sid); // run state cleared for this session
+      }
+    });
     void (async () => {
       try {
         for await (const ev of ctx.event.subscribe({
@@ -380,22 +456,7 @@ export default {
           signal: controller.signal,
         })) {
           try {
-            const sid = extractSessionID(ev);
-            if (sid === '') continue;
-            const state = runStates.get(sid) ?? null;
-            if (shouldNudge(state, nudged.has(sid))) {
-              const send = ctx.session.synthetic;
-              if (typeof send === 'function') {
-                const summary = asString(state?.continuation?.summary);
-                await send({
-                  sessionID: sid,
-                  text: buildNudgeText(sid, summary !== '' ? summary : 'run pending'),
-                });
-              }
-              nudged.add(sid);
-            } else if (state === null || state.continuation === null) {
-              nudged.delete(sid); // run state cleared for this session
-            }
+            await onSessionIdle(ev);
           } catch (err) {
             console.error('[opencode-conductor] idle nudge failed (non-fatal):', err);
           }
@@ -406,14 +467,18 @@ export default {
     })();
 
     // All-events sink: resets the nudge guard when a session shows non-idle
-    // activity (and doubles as the diagnostics sink).
+    // activity (and doubles as the diagnostics sink). Per-event handling is
+    // timed like every other hook when OPENCODE_CONDUCTOR_TIMING=1.
+    const onAnyEvent = timed('event:sink', async (/** @type {unknown} */ ev) => {
+      if (eventType(ev) === 'session.idle') return;
+      const sid = extractSessionID(ev);
+      if (sid !== '') nudged.delete(sid);
+    });
     void (async () => {
       try {
         for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
           try {
-            if (eventType(ev) === 'session.idle') continue;
-            const sid = extractSessionID(ev);
-            if (sid !== '') nudged.delete(sid);
+            await onAnyEvent(ev);
           } catch {
             // Non-fatal.
           }
@@ -423,6 +488,7 @@ export default {
       }
     })();
 
+    logTiming('setup', setupStartedAt);
     return () => {
       controller.abort();
       // Best-effort hygiene: remove the instruction entry we published.

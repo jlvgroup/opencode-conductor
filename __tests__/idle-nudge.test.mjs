@@ -3,6 +3,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { shouldNudge, extractSessionID, buildNudgeText } from '../src/nudge.js';
+import { loadRunState } from '../src/boulder.js';
 
 /** A loaded run state with unfinished work (persisted-artifact shape). */
 const UNFINISHED = {
@@ -68,6 +69,46 @@ describe('opencode-conductor idle nudge decisions (P3)', () => {
       extractSessionID({ properties: { sessionID: 'b' }, session: { id: 'c' } }),
       'b',
     );
+  });
+
+  it('never nudges a completed work, even when another run is unfinished (upstream #4744)', () => {
+    assert.equal(
+      shouldNudge(
+        {
+          shimmed: false,
+          runs: [{ id: 'r1', status: 'running' }],
+          continuation: { sessionID: 'ses_1', summary: 's', status: 'COMPLETED' },
+        },
+        false,
+      ),
+      false,
+    );
+  });
+
+  it('boulder migration carries the active work status into the continuation (#4744)', () => {
+    const completedActive = loadRunState({
+      schema_version: 2,
+      active_work_id: 'w_done',
+      works: {
+        w_done: { work_id: 'w_done', status: 'completed', session_ids: ['ses_done'] },
+        w_live: { work_id: 'w_live', status: 'active', session_ids: ['ses_live'] },
+      },
+      session_ids: ['ses_done'],
+    });
+    assert.equal(completedActive.continuation?.status, 'completed');
+    assert.equal(shouldNudge(completedActive, false), false);
+
+    const liveActive = loadRunState({
+      schema_version: 2,
+      active_work_id: 'w_live',
+      works: {
+        w_done: { work_id: 'w_done', status: 'completed', session_ids: ['ses_done'] },
+        w_live: { work_id: 'w_live', status: 'active', session_ids: ['ses_live'] },
+      },
+      session_ids: ['ses_live'],
+    });
+    assert.equal(liveActive.continuation?.status, 'active');
+    assert.equal(shouldNudge(liveActive, false), true);
   });
 
   it('builds a nudge text naming the session and the work', () => {

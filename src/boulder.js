@@ -15,7 +15,7 @@
 // Backup-before-convert: converted state is written ONLY to the plugin-owned
 // state/migrated-boulder-v2.json; .omo originals are read, never modified.
 /** @typedef {Record<string, unknown>} RunEntry */
-/** @typedef {{ sessionID: string, summary: string }} Continuation */
+/** @typedef {{ sessionID: string, summary: string, status?: string }} Continuation */
 /** @typedef {{ shimmed: boolean, runs: RunEntry[], continuation: Continuation | null, reason?: string }} RunStateResult */
 /** @typedef {{ name: string, raw: unknown }} NamedDoc */
 /** @typedef {{ file: string, status: string, reason?: string, sessionID?: string }} EntryReport */
@@ -107,6 +107,7 @@ function migrateBoulderDoc(doc) {
     continuation: {
       sessionID,
       summary: buildSummary(sessionID, `boulder work ${workID} (${status}), ${String(runs.length)} work(s)`),
+      status,
     },
   };
 }
@@ -234,7 +235,11 @@ function coerceRunStateResult(value) {
       ? value.continuation.summary
       : buildSummary(sessionID, 'persisted continuation');
   const runs = Array.isArray(value.runs) ? value.runs.filter((r) => isRecord(r)) : [];
-  return { shimmed: value.shimmed === true, runs, continuation: { sessionID, summary } };
+  const contStatus = value.continuation.status;
+  /** @type {Continuation} */
+  const continuation = { sessionID, summary };
+  if (typeof contStatus === 'string' && contStatus.length > 0) continuation.status = contStatus;
+  return { shimmed: value.shimmed === true, runs, continuation };
 }
 
 /**

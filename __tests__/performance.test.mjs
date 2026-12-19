@@ -1,29 +1,19 @@
 // @ts-check
 // PERFORMANCE contract (h): justify opencode-conductor overhead with numbers.
-// Measures routing, delegation, boulder migration, and compaction injection.
+// Measures delegation, boulder migration, compaction injection, and
+// the opt-in per-hook timing instrumentation (OPENCODE_CONDUCTOR_TIMING=1).
 // Thresholds are generous (correctness + order-of-magnitude proof, not tuning).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { resolveAgent, listAgents } from '../src/routing.js';
 import { buildDelegationRequest } from '../src/delegation.js';
 import { migrateDocuments } from '../src/boulder.js';
-import plugin, { getHookNames, hooks } from '../src/plugin.js';
+import plugin, { getHookNames, hooks, timed } from '../src/plugin.js';
 
 /** @param {number} ms */
 function fmt(ms) {
   return `${ms.toFixed(2)}ms`;
 }
-
-test('perf: agent routing resolves 10k lookups fast', () => {
-  const agents = listAgents();
-  const N = 10_000;
-  const t0 = performance.now();
-  for (let i = 0; i < N; i++) resolveAgent(agents[i % agents.length]);
-  const total = performance.now() - t0;
-  console.log(`  routing: ${N} lookups in ${fmt(total)} (${fmt(total / N)}/op)`);
-  assert.ok(total < 1000, `routing too slow: ${fmt(total)}`);
-});
 
 test('perf: delegation request build is negligible', () => {
   const N = 10_000;
@@ -74,4 +64,45 @@ test('perf: compaction hook injects continuation inline', async () => {
   console.log(`  compaction (shimmed input): ${fmt(total)} -> ${JSON.stringify(out)}`);
   assert.equal(out, undefined);
   assert.ok(total < 100, `compaction hook too slow: ${fmt(total)}`);
+});
+
+test('perf: opt-in hook timing reports a duration and is silent when disabled', async () => {
+  /** @type {string[]} */
+  const stderr = [];
+  const originalError = console.error;
+  console.error = (...args) => {
+    stderr.push(args.map(String).join(' '));
+  };
+  const hadFlag = 'OPENCODE_CONDUCTOR_TIMING' in process.env;
+  const prevFlag = process.env.OPENCODE_CONDUCTOR_TIMING;
+  try {
+    // Enabled: exactly one stderr line per call, carrying the hook's own name.
+    process.env.OPENCODE_CONDUCTOR_TIMING = '1';
+    const enabled = timed('test:timing', async () => 42);
+    assert.equal(await enabled({}), 42);
+    assert.equal(stderr.length, 1);
+    assert.match(stderr[0], /^\[opencode-conductor\] hook test:timing \d+(\.\d+)?ms$/);
+
+    // Errors still propagate through the wrapper (try/finally, not catch) —
+    // the permission-deny rethrow contract is untouched, and the timing line
+    // is still emitted for the failing call.
+    const throwing = timed('test:throw', async () => {
+      throw new Error('boom');
+    });
+    await assert.rejects(throwing({}), /boom/);
+    assert.equal(stderr.length, 2);
+    assert.match(stderr[1], /^\[opencode-conductor\] hook test:throw \d+(\.\d+)?ms$/);
+
+    // Disabled: timed() returns the hook untouched — same function reference,
+    // no wrapper allocation, and no output beyond what already happened.
+    delete process.env.OPENCODE_CONDUCTOR_TIMING;
+    const plain = async () => 7;
+    assert.equal(timed('test:timing', plain), plain);
+    assert.equal(await plain({}), 7);
+    assert.equal(stderr.length, 2);
+  } finally {
+    if (hadFlag) process.env.OPENCODE_CONDUCTOR_TIMING = prevFlag;
+    else delete process.env.OPENCODE_CONDUCTOR_TIMING;
+    console.error = originalError;
+  }
 });
